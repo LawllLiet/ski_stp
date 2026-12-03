@@ -103,7 +103,13 @@ class Model:
         if op in ('booland','boolor'):
             _, result, args = c
             operator = 'and' if op == 'booland' else 'or'
-            rhs = f'({operator} ' + ' '.join(f'(= {a.name} #b1)' for a in args) + ')'
+            operands = [f'(= {a.name} #b1)' for a in args]
+            if not operands:
+                rhs = 'true' if op == 'booland' else 'false'
+            elif len(operands) == 1:
+                rhs = operands[0]
+            else:
+                rhs = f'({operator} ' + ' '.join(operands) + ')'
             return f'(assert (= (= {result.name} #b1) {rhs}))'
         return f'(assert ({op} {self.expression(c[1])} {bv(0)}))'
     def validate(self, extra=()):

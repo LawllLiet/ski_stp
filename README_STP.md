@@ -10,10 +10,13 @@
 
 ```bash
 cd /Users/grandkinez/Downloads/codex_skinny_lin/stp_skinny
+python3 check_stp.py
 python3 solve_stp.py --tr 23 --ini 2 --mat 12 --time 3600
 python3 solve_stp.py --tr 23 --all --time 3600
 python3 solve_stp.py --tr 23 --ini 2 --mat 12 --time 3600 --no-gnd
 ```
+
+`check_stp.py` 用很小的可满足查询检查 SMT-LIB2 解析、不同操作数数量的逻辑运算及 `get-value` 赋值读取；STP 不在 PATH 时可以执行 `python3 check_stp.py --stp /path/to/stp`。如果更新了程序，需重新运行 `solve_stp.py` 生成新查询，已经写出的旧 `.smt2` 不会自动修复。
 
 GnD 默认启用；`--no-gnd` 禁止所有猜测，以便搜索基线模型。`--time` 是每一组 `(ini, mat)` 的总秒数，而非每次调用；0 表示无限时。`--all` 枚举全部不同的起始轮与匹配轮。`--outdir` 指定输出目录，默认为当前目录下 `stp_solutions`。23 轮的运行时间和内存取决于 STP 版本及机器，不能保证在给定时限内找到解或证明最优。
 
