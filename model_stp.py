@@ -12,6 +12,7 @@ import sys
 
 import stp_backend as gp
 from stp_backend import GRB
+from mc_subspace_stp import add_mc_column
 
 from CPMITM_LIN import (
     Cell,
@@ -53,6 +54,14 @@ class Index:
         self.gammas = []
         self.enc_b = []
         self.enc_r = []
+        self.enc_raw_b = []
+        self.enc_raw_r = []
+        self.enc_mc_duplicate_b = []
+        self.enc_mc_duplicate_r = []
+        self.art_enc_b = []
+        self.art_enc_r = []
+        self.mc_subspace = []
+        self.mc_mode = "legacy"
         self.ksa_b = []
         self.ksa_r = []
         self.GObj = None
@@ -70,18 +79,41 @@ def _states(model, prefix, rounds):
     return [[Cell(model, f"{prefix}_j{j}_r{r}") for j in range(16)] for r in range(rounds)]
 
 
-def _record_enc(index, pair):
+def _record_enc(index, pair, raw_pair=None):
     d_enc_b, d_enc_r = pair
     index.enc_b.append(d_enc_b)
     index.enc_r.append(d_enc_r)
+    raw_b, raw_r = raw_pair if raw_pair is not None else pair
+    index.enc_raw_b.append(raw_b)
+    index.enc_raw_r.append(raw_r)
+
+
+def _record_mc(index, deltas):
+    for pair, raw_pair in zip(deltas, deltas.raw_deltas):
+        _record_enc(index, pair, raw_pair)
+    for duplicate_b, duplicate_r in deltas.corrections:
+        index.enc_mc_duplicate_b.append(duplicate_b)
+        index.enc_mc_duplicate_r.append(duplicate_r)
 
 
 def _record_art(index, deltas):
     d_enc_b, d_enc_r, d_ksa_b, d_ksa_r = deltas
-    index.enc_b.append(d_enc_b)
-    index.enc_r.append(d_enc_r)
+    _record_enc(index, (d_enc_b, d_enc_r))
+    index.art_enc_b.append(d_enc_b)
+    index.art_enc_r.append(d_enc_r)
     index.ksa_b.append(d_ksa_b)
     index.ksa_r.append(d_ksa_r)
+
+
+def _add_mc_subspace(model, index, rnd, inputs, outputs, direction):
+    for col in range(4):
+        cells = column_indices(col)
+        column = add_mc_column(model, [inputs[i] for i in cells],
+                               [outputs[i] for i in cells], direction,
+                               f"MC_r{rnd}_c{col}")
+        index.enc_b.append(column.rank_b)
+        index.enc_r.append(column.rank_r)
+        index.mc_subspace.append((rnd, col, column))
 
 
 def _add_art(model, index, rnd, pre_art, post_art, forward: bool):
@@ -144,12 +176,16 @@ def _add_round(model, index, rnd, kind):
     _add_sr(model, rnd, y_state, z_state)
     if kind == "F":
         mc_input = _gnd_input(model, index, rnd, "F", "Z", z_state)
-        for pair in add_mc_forward(model, mc_input, index.X[nxt], f"MC_r{rnd}"):
-            _record_enc(index, pair)
+        if index.mc_mode == "subspace":
+            _add_mc_subspace(model, index, rnd, mc_input, index.X[nxt], "forward")
+        else:
+            _record_mc(index, add_mc_forward(model, mc_input, index.X[nxt], f"MC_r{rnd}"))
     elif kind == "B":
         mc_input = _gnd_input(model, index, rnd, "B", "X", index.X[nxt])
-        for pair in add_mc_backward(model, z_state, mc_input, f"MC_r{rnd}"):
-            _record_enc(index, pair)
+        if index.mc_mode == "subspace":
+            _add_mc_subspace(model, index, rnd, mc_input, z_state, "backward")
+        else:
+            _record_mc(index, add_mc_backward(model, z_state, mc_input, f"MC_r{rnd}"))
     else:
         for col in range(4):
             x_cells = [z_state[cell] for cell in column_indices(col)]
@@ -157,12 +193,15 @@ def _add_round(model, index, rnd, kind):
             index.gammas.append(add_match_column(model, x_cells, y_cells, f"MAT_c{col}"))
 
 
-def build_model(total_round, ini_r, mat_r, enable_gnd=True):
+def build_model(total_round, ini_r, mat_r, enable_gnd=True, mc_mode="legacy"):
     """建好模型并设好目标，不求解。"""
+    if mc_mode not in ("legacy", "subspace"):
+        raise ValueError("mc_mode must be legacy or subspace")
     forward, mat, backward = round_partition(total_round, ini_r, mat_r)
     model = gp.Model(f"skinny_lin_TR{total_round}_ini{ini_r}_mat{mat}")
     model.ModelSense = GRB.MAXIMIZE
     index = Index()
+    index.mc_mode = mc_mode
     index.tr = total_round
     index.ini_r = ini_r
     index.mat_r = mat
@@ -250,6 +289,57 @@ def _state_colors(cells):
     return [_color_of(cell) for cell in cells]
 
 
+def enc_accounting(index):
+    """展示原始门消耗、MC 列内重复和纳入平衡式的净消耗。"""
+    report = {}
+    if getattr(index, "mc_mode", "legacy") == "subspace":
+        for color in ("b", "r"):
+            art = getattr(index, "art_enc_" + color)
+            ranks = [getattr(column, "rank_" + color)
+                     for _, _, column in index.mc_subspace]
+
+            def summary(variables):
+                values = {}
+                for var in variables:
+                    value = int(round(var.X))
+                    if abs(var.X - value) > 1e-5 or value < 0:
+                        raise ValueError(f"invalid ENC count for {var.name}: {var.X}")
+                    if value:
+                        values[var.name] = value
+                return {"count": sum(values.values()), "locations": list(values),
+                        "values": values}
+
+            report[color] = {"art": summary(art), "mc_rank": summary(ranks),
+                             "net": summary(getattr(index, "enc_" + color))}
+            if (report[color]["art"]["count"] + report[color]["mc_rank"]["count"]
+                    != report[color]["net"]["count"]):
+                raise ValueError(f"ENC {color} 的 ART、MC 和总消耗不一致")
+        return report
+    for color in ("b", "r"):
+        net = getattr(index, "enc_" + color)
+        raw = getattr(index, "enc_raw_" + color, net)
+        duplicate = getattr(index, "enc_mc_duplicate_" + color, [])
+        entry = {}
+        for label, variables in (("raw", raw), ("mc_duplicate", duplicate), ("net", net)):
+            locations = [v.name for v in variables if _bit(v.X)]
+            entry[label] = {"count": len(locations), "locations": locations}
+        if entry["raw"]["count"] - entry["mc_duplicate"]["count"] != entry["net"]["count"]:
+            raise ValueError(f"ENC {color} 的原始、重复和净消耗不一致")
+        report[color] = entry
+    return report
+
+
+def mc_subspace_report(index):
+    return [{"round": rnd, "column": col, "direction": column.direction,
+             "input_state": "Z" if column.direction == "forward" else "X",
+             "input_state_round": rnd if column.direction == "forward" else (rnd + 1) % index.tr,
+             "input_after_gnd": index.enable_gnd,
+             "output_state": "X" if column.direction == "forward" else "Z",
+             "output_state_round": (rnd + 1) % index.tr if column.direction == "forward" else rnd,
+             "colors": column.audit()}
+            for rnd, col, column in getattr(index, "mc_subspace", [])]
+
+
 def extract_solution(index: Index):
     """读当前解。γ 必须落在整数上，否则凸包没有把掩码夹紧。"""
     gammas = []
@@ -292,6 +382,7 @@ def extract_solution(index: Index):
                                "after": _color_of(entry["after"]), "type": label})
     return {
         "TR": index.tr,
+        "mc_mode": index.mc_mode,
         "ini_r": index.ini_r,
         "mat_r": index.mat_r,
         "GObj": index.GObj.X,
@@ -317,6 +408,8 @@ def extract_solution(index: Index):
         ],
         "match_gamma": gammas,
         "match_equations": equations,
+        "enc_accounting": enc_accounting(index),
+        "mc_subspace": mc_subspace_report(index),
         "note": (
             "GDeg1 是剩余蓝密钥单元 dB，GDeg2 是剩余红密钥单元 dR，"
             "GMat 是四列 γ 之和，并且至少为 1。绿色按非白参加匹配。"
@@ -331,13 +424,34 @@ def format_report(sol) -> str:
 
     lines = [
         f"TR={sol['TR']}  ini_r={sol['ini_r']}  mat_r={sol['mat_r']}",
+        f"MC mode={sol.get('mc_mode', 'legacy')}",
         f"GObj={sol['GObj']:.6f}",
         f"dB=GDeg1={sol['GDeg1']}  dR=GDeg2={sol['GDeg2']}  dM=GMat={sol['GMat']}",
         f"nLIN={sol['nLIN']}  alpha={sol['alpha']:.6f}  lin_at={sol['lin_at']}",
         f"GnD enabled={sol['gnd_enabled']}  counts={sol['gnd_counts']}",
         f"GnD locations={sol['gnd_at']}",
-        "",
     ]
+    for color, accounting in sol["enc_accounting"].items():
+        if sol.get("mc_mode", "legacy") == "subspace":
+            lines.append(f"ENC {color}: ART={accounting['art']['count']}  "
+                         f"MC rank={accounting['mc_rank']['count']}  "
+                         f"net={accounting['net']['count']}")
+            for label in ("art", "mc_rank", "net"):
+                lines.append(f"  {label} values={accounting[label]['values']}")
+        else:
+            lines.append(f"ENC {color}: raw={accounting['raw']['count']}  "
+                         f"MC duplicates={accounting['mc_duplicate']['count']}  "
+                         f"net={accounting['net']['count']}")
+            for label in ("raw", "mc_duplicate", "net"):
+                lines.append(f"  {label} locations={accounting[label]['locations']}")
+    for entry in sol.get("mc_subspace", []):
+        lines.append(f"MC round={entry['round']} column={entry['column']} "
+                     f"direction={entry['direction']}")
+        for color, info in entry["colors"].items():
+            lines.append(f"  {color}: rank={info['rank']} basis={info['basis']} "
+                         f"gate_order={info['gate_order']} pair={info['triple_pair']} "
+                         f"steps={info['witness_steps']}")
+    lines.append("")
     for rnd in range(sol["TR"]):
         lines.append(f"round {rnd}  {sol['kind'][str(rnd)]}")
         lines.append("X")

@@ -128,9 +128,39 @@ def add_sc(model, src, dst, ell, name):
     model.addConstr(dst.w == src.w + green - ell, name=name + "_w")
 
 
+class MCDeltas(list):
+    """兼容原有逐门净消耗列表，同时保留原始消耗和去重标志。"""
+
+    def __init__(self):
+        super().__init__()
+        self.raw_deltas = []
+        self.corrections = []
+
+
+def _mc_deduplicate(model, first, second, extra, name, net_name):
+    """同步同一色投影的消耗，再扣除两门都记录的同一条方程。
+
+    额外输入不是白色且不含该色时，两门对该色有相同的表达式，
+    故其原始消耗必须相同。白色会遮蔽输出，不能套用该等式。
+    """
+    net, corrections = [], []
+    for color, left, right, extra_bit in zip(
+        ("B", "R"), first, second, (extra.b, extra.red)
+    ):
+        model.addConstr(left - right <= extra_bit + extra.w, name=f"{name}_{color}_sync1")
+        model.addConstr(right - left <= extra_bit + extra.w, name=f"{name}_{color}_sync2")
+        both = add_and(model, left, right, f"{name}_{color}_both")
+        duplicate = add_and_not(model, both, extra_bit, f"{name}_{color}")
+        adjusted = model.addVar(vtype=GRB.BINARY, name=f"{net_name}_dEnc{color}")
+        model.addConstr(adjusted + duplicate == right, name=f"{net_name}_{color}_balance")
+        net.append(adjusted)
+        corrections.append(duplicate)
+    return tuple(net), tuple(corrections)
+
+
 def add_mc_forward(model, zin, xout, name):
-    """(a,b,c,d) → (a⊕c⊕d, a, b⊕c, a⊕c)。α 用一次 2XOR，不拆成两步。"""
-    deltas = []
+    """(a,b,c,d) → (a⊕c⊕d, a, b⊕c, a⊕c)。按列去重相同的消耗方程。"""
+    deltas = MCDeltas()
     for index in range(4):
         a = zin[index]
         b = zin[index + 4]
@@ -140,16 +170,22 @@ def add_mc_forward(model, zin, xout, name):
         beta = xout[index + 4]
         gamma = xout[index + 8]
         eta = xout[index + 12]
-        deltas.append(add_enc_gate(model, [a, c, d], alpha, f"{name}_a{index}"))
+        alpha_delta = add_enc_gate(model, [a, c, d], alpha, f"{name}_a{index}")
         add_copy(model, a, beta, f"{name}_b{index}")
-        deltas.append(add_enc_gate(model, [b, c], gamma, f"{name}_g{index}"))
-        deltas.append(add_enc_gate(model, [a, c], eta, f"{name}_e{index}"))
+        gamma_delta = add_enc_gate(model, [b, c], gamma, f"{name}_g{index}")
+        eta_delta = add_enc_gate(model, [a, c], eta, f"{name}_e{index}")
+        eta_net, duplicate = _mc_deduplicate(
+            model, alpha_delta, eta_delta, d, f"{name}_dup{index}", f"{name}_e{index}_net"
+        )
+        deltas.extend((alpha_delta, gamma_delta, eta_net))
+        deltas.raw_deltas.extend((alpha_delta, gamma_delta, eta_delta))
+        deltas.corrections.append(duplicate)
     return deltas
 
 
 def add_mc_backward(model, zin, xout, name):
     """逆列：a=β，b=β⊕γ⊕η，c=β⊕η，d=α⊕η。b 用一次 2XOR。"""
-    deltas = []
+    deltas = MCDeltas()
     for index in range(4):
         a = zin[index]
         b = zin[index + 4]
@@ -160,9 +196,15 @@ def add_mc_backward(model, zin, xout, name):
         gamma = xout[index + 8]
         eta = xout[index + 12]
         add_copy(model, beta, a, f"{name}_a{index}")
-        deltas.append(add_enc_gate(model, [beta, gamma, eta], b, f"{name}_b{index}"))
-        deltas.append(add_enc_gate(model, [beta, eta], c, f"{name}_c{index}"))
-        deltas.append(add_enc_gate(model, [alpha, eta], d, f"{name}_d{index}"))
+        b_delta = add_enc_gate(model, [beta, gamma, eta], b, f"{name}_b{index}")
+        c_delta = add_enc_gate(model, [beta, eta], c, f"{name}_c{index}")
+        d_delta = add_enc_gate(model, [alpha, eta], d, f"{name}_d{index}")
+        c_net, duplicate = _mc_deduplicate(
+            model, b_delta, c_delta, gamma, f"{name}_dup{index}", f"{name}_c{index}_net"
+        )
+        deltas.extend((b_delta, c_net, d_delta))
+        deltas.raw_deltas.extend((b_delta, c_delta, d_delta))
+        deltas.corrections.append(duplicate)
     return deltas
 
 

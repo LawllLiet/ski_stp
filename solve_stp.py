@@ -65,14 +65,18 @@ def load_values(model, output):
 
 
 def solve(args, ini, mat):
-    model, index = build_model(args.tr, ini, mat, enable_gnd=not args.no_gnd)
-    stem = Path(args.outdir) / f'TR{args.tr}_ini{ini}_mat{mat}'
+    mc_mode = 'subspace' if getattr(args, 'mc_subspace', False) else 'legacy'
+    model, index = build_model(args.tr, ini, mat, enable_gnd=not args.no_gnd,
+                               mc_mode=mc_mode)
+    suffix = '_subspace' if mc_mode == 'subspace' else ''
+    stem = Path(args.outdir) / f'TR{args.tr}_ini{ini}_mat{mat}{suffix}'
     stem.parent.mkdir(parents=True, exist_ok=True)
     if args.write_only:
         # Base feasibility query; add constraints and get-value manually if desired.
         stem.with_suffix('.smt2').write_text(model.smt(), encoding='utf-8')
         print(f'已写入 {stem}.smt2（基础可行性模型）', flush=True)
-        return {'status': 'write_only'}
+        return {'TR': args.tr, 'ini_r': ini, 'mat_r': mat,
+                'mc_mode': mc_mode, 'status': 'write_only'}
     deadline = time.monotonic() + args.time if args.time else None
     vals = candidates(); lo = 0; hi = len(vals)-1; best = None; interrupted = False
     while lo <= hi:
@@ -114,7 +118,8 @@ def solve(args, ini, mat):
     if best is None:
         status = 'unknown' if interrupted else 'unsat'
         print(f'状态：{status}', flush=True)
-        return {'TR': args.tr, 'ini_r': ini, 'mat_r': mat, 'status': status}
+        return {'TR': args.tr, 'ini_r': ini, 'mat_r': mat,
+                'mc_mode': mc_mode, 'status': status}
     sol, query, output = best
     sol['status'] = 'feasible_unproven' if interrupted else 'optimal'
     stem.with_suffix('.smt2').write_text(query, encoding='utf-8')
@@ -132,7 +137,8 @@ def main():
     p.add_argument('--time', type=float, default=120, help='每个切分总时限（秒）；0 为不限时')
     p.add_argument('--stp', default='stp', help='STP 可执行文件路径')
     p.add_argument('--outdir', default='stp_solutions'); p.add_argument('--write-only', action='store_true')
-    p.add_argument('--no-gnd', action='store_true', help='禁用 GnD，退化为原着色模型')
+    p.add_argument('--no-gnd', action='store_true', help='禁用 GnD 着色扩展')
+    p.add_argument('--mc-subspace', action='store_true', help='使用局部方程子空间及秩计算 MC 消耗')
     args = p.parse_args()
     if not 2 <= args.tr <= 128: p.error('轮数须在 2..128，确保 16 位有符号算术不溢出')
     if args.time < 0: p.error('--time 不能为负')
@@ -144,7 +150,8 @@ def main():
     except (RuntimeError, ValueError) as exc:
         print(f'错误：{exc}', file=sys.stderr); return 1
     Path(args.outdir).mkdir(parents=True, exist_ok=True)
-    (Path(args.outdir)/f'Result_TR{args.tr}.json').write_text(json.dumps(results, ensure_ascii=False, indent=2)+'\n', encoding='utf-8')
+    suffix = '_subspace' if args.mc_subspace else ''
+    (Path(args.outdir)/f'Result_TR{args.tr}{suffix}.json').write_text(json.dumps(results, ensure_ascii=False, indent=2)+'\n', encoding='utf-8')
     return 0
 
 if __name__ == '__main__': sys.exit(main())
